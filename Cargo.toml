@@ -38,6 +38,11 @@ subtle = "2"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2", "system-proxy"] }
+bytes = "1.12.2"
+notify-rust = "4.19.0"
+tracing-journald = "0.3.2"
+sha2 = "0.11.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

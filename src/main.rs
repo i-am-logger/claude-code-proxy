@@ -1,3 +1,8 @@
+mod notify;
+mod reminders;
+mod seen;
+mod upstream;
+
 use axum::{
     Json, Router,
     extract::State,
@@ -6,7 +11,7 @@ use axum::{
         IntoResponse,
         sse::{Event, Sse},
     },
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -37,12 +42,52 @@ struct Cli {
     /// Default Claude model (haiku/sonnet/opus)
     #[arg(short, long, env = "CLAUDE_MODEL", default_value = "sonnet")]
     model: String,
+
+    /// Strip <system-reminder> blocks from the spawned claude's API requests
+    #[arg(long, env = "STRIP_REMINDERS")]
+    strip_reminders: bool,
+
+    /// Upstream Anthropic API for --strip-reminders
+    /// [default: $ANTHROPIC_BASE_URL, else https://api.anthropic.com]
+    #[arg(long, env = "ANTHROPIC_UPSTREAM")]
+    upstream: Option<String>,
+
+    /// File of already-reported reminders; only new ones warn
+    /// [default: $XDG_STATE_HOME/claude-code-proxy/seen-reminders]
+    #[arg(long, env = "SEEN_FILE")]
+    seen_file: Option<std::path::PathBuf>,
+
+    /// Show WARN/ERROR events as desktop notifications
+    #[arg(long, env = "NOTIFY")]
+    notify: bool,
+
+    /// Seconds to collapse further warnings into one notification
+    #[arg(long, env = "NOTIFY_WINDOW", default_value = "30")]
+    notify_window: u64,
 }
 
 #[derive(Clone)]
 struct AppState {
     api_key: String,
     default_model: String,
+    /// ANTHROPIC_BASE_URL for the spawned claude (set with --strip-reminders)
+    child_base_url: Option<String>,
+}
+
+/// Route the child's API traffic through this server's /anthropic route.
+fn apply_child_env(cmd: &mut Command, base_url: Option<&str>) {
+    let Some(url) = base_url else { return };
+    cmd.env("ANTHROPIC_BASE_URL", url);
+    // keep a system HTTP(S)_PROXY from capturing the loopback hop
+    let existing = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let no_proxy = if existing.is_empty() {
+        "127.0.0.1,localhost,::1".to_string()
+    } else {
+        format!("{existing},127.0.0.1,localhost,::1")
+    };
+    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
 }
 
 // --- Request types ---
@@ -324,6 +369,7 @@ async fn call_claude(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    base_url: Option<&str>,
 ) -> Result<String, String> {
     let mut args = vec![
         "--print".to_string(),
@@ -343,7 +389,9 @@ async fn call_claude(
         "calling claude"
     );
 
-    let mut child = Command::new("claude")
+    let mut cmd = Command::new("claude");
+    apply_child_env(&mut cmd, base_url);
+    let mut child = cmd
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -379,6 +427,7 @@ async fn call_claude_streaming(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    base_url: Option<&str>,
 ) -> Result<tokio::process::Child, String> {
     let mut args = vec![
         "--print".to_string(),
@@ -396,7 +445,9 @@ async fn call_claude_streaming(
 
     info!(model, "starting claude streaming");
 
-    let mut child = Command::new("claude")
+    let mut cmd = Command::new("claude");
+    apply_child_env(&mut cmd, base_url);
+    let mut child = cmd
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -506,19 +557,24 @@ async fn chat_completions(
     );
 
     if req.stream {
-        let mut child = call_claude_streaming(&model, &parsed.system_prompt, &parsed.user_prompt)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: ErrorDetail {
-                            message: e,
-                            r#type: "server_error".into(),
-                        },
-                    }),
-                )
-            })?;
+        let mut child = call_claude_streaming(
+            &model,
+            &parsed.system_prompt,
+            &parsed.user_prompt,
+            state.child_base_url.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: ErrorDetail {
+                        message: e,
+                        r#type: "server_error".into(),
+                    },
+                }),
+            )
+        })?;
 
         // Take stdout BEFORE creating the stream — child stays alive via _child binding
         let stdout = child.stdout.take().ok_or_else(|| {
@@ -584,19 +640,24 @@ async fn chat_completions(
 
         Ok(Sse::new(stream).into_response())
     } else {
-        let response = call_claude(&model, &parsed.system_prompt, &parsed.user_prompt)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: ErrorDetail {
-                            message: e,
-                            r#type: "server_error".into(),
-                        },
-                    }),
-                )
-            })?;
+        let response = call_claude(
+            &model,
+            &parsed.system_prompt,
+            &parsed.user_prompt,
+            state.child_base_url.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: ErrorDetail {
+                        message: e,
+                        r#type: "server_error".into(),
+                    },
+                }),
+            )
+        })?;
 
         let prompt_len = (parsed.system_prompt.len() + parsed.user_prompt.len()) as u32 / 4;
         let completion_len = response.len() as u32 / 4;
@@ -653,9 +714,14 @@ async fn responses(
     };
 
     if req.stream {
-        let mut child = call_claude_streaming(&model, &parsed.system_prompt, &parsed.user_prompt)
-            .await
-            .map_err(make_error)?;
+        let mut child = call_claude_streaming(
+            &model,
+            &parsed.system_prompt,
+            &parsed.user_prompt,
+            state.child_base_url.as_deref(),
+        )
+        .await
+        .map_err(make_error)?;
 
         let stdout = child
             .stdout
@@ -718,9 +784,14 @@ async fn responses(
 
         Ok(Sse::new(stream).into_response())
     } else {
-        let response = call_claude(&model, &parsed.system_prompt, &parsed.user_prompt)
-            .await
-            .map_err(make_error)?;
+        let response = call_claude(
+            &model,
+            &parsed.system_prompt,
+            &parsed.user_prompt,
+            state.child_base_url.as_deref(),
+        )
+        .await
+        .map_err(make_error)?;
 
         let input_len = (parsed.system_prompt.len() + parsed.user_prompt.len()) as u32 / 4;
         let output_len = response.len() as u32 / 4;
@@ -755,23 +826,82 @@ async fn responses(
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "claude_code_proxy=info".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
-    let api_key = cli.api_key;
+    init_tracing(&cli);
     let default_model = normalize_model(&cli.model);
-    let port = cli.port;
+
+    let host = cli.host;
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{}", cli.port))
+        .await
+        .expect("Failed to bind");
+    let local = listener.local_addr().expect("Failed to read local address");
+
+    let mut child_base_url = None;
+    let mut anthropic = None;
+    if cli.strip_reminders {
+        let base = cli
+            .upstream
+            .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.anthropic.com".into());
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let ip = match local.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        child_base_url = Some(format!(
+            "http://{}/anthropic/{token}",
+            std::net::SocketAddr::new(ip, local.port())
+        ));
+        info!(upstream = %base, "stripping system-reminders from claude API requests");
+        anthropic = Some(Arc::new(upstream::Upstream {
+            base,
+            token,
+            client: reqwest::Client::new(),
+            seen: match cli.seen_file.clone().or_else(seen::default_path) {
+                Some(path) => {
+                    info!(path = %path.display(), "seen-reminders file");
+                    seen::Seen::load(path)
+                }
+                None => seen::Seen::memory(),
+            },
+        }));
+    }
 
     let state = Arc::new(AppState {
-        api_key,
+        api_key: cli.api_key,
         default_model: default_model.clone(),
+        child_base_url,
     });
 
+    info!(%local, model = default_model, "claude-code-proxy starting");
+    axum::serve(listener, router(state, anthropic))
+        .await
+        .unwrap();
+}
+
+/// Under systemd (JOURNAL_STREAM set) log to journald with real priorities,
+/// so `journalctl -p warning` works; otherwise to stderr.
+fn init_tracing(cli: &Cli) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "claude_code_proxy=info".into());
+    let journald = std::env::var_os("JOURNAL_STREAM").and_then(|_| tracing_journald::layer().ok());
+    let stderr = journald.is_none().then(tracing_subscriber::fmt::layer);
+    let notify = cli
+        .notify
+        .then(|| notify::NotifyLayer::desktop(std::time::Duration::from_secs(cli.notify_window)));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(journald)
+        .with(stderr)
+        .with(notify)
+        .init();
+}
+
+fn router(state: Arc<AppState>, anthropic: Option<Arc<upstream::Upstream>>) -> Router {
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
@@ -783,13 +913,16 @@ async fn main() {
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)) // 1MB max request body
         .with_state(state);
 
-    let host = cli.host;
-    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
-        .await
-        .expect("Failed to bind");
-
-    info!(%host, port, model = default_model, "claude-code-proxy starting");
-    axum::serve(listener, app).await.unwrap();
+    match anthropic {
+        Some(up) => app.merge(
+            Router::new()
+                .route("/anthropic/{token}/{*path}", any(upstream::forward))
+                // Claude Code requests carry the whole conversation
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+                .with_state(up),
+        ),
+        None => app,
+    }
 }
 
 #[cfg(test)]
@@ -804,17 +937,9 @@ mod tests {
         let state = Arc::new(AppState {
             api_key: "test-key".into(),
             default_model: "sonnet".into(),
+            child_base_url: None,
         });
-
-        Router::new()
-            .route("/health", get(health))
-            .route("/v1/models", get(models.clone()))
-            .route("/models", get(models))
-            .route("/v1/chat/completions", post(chat_completions.clone()))
-            .route("/chat/completions", post(chat_completions))
-            .route("/v1/responses", post(responses.clone()))
-            .route("/responses", post(responses))
-            .with_state(state)
+        router(state, None)
     }
 
     async fn send_request(
